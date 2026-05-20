@@ -508,13 +508,97 @@ Next action:
 
 当前建议：若平台训练机会非常少，下一次平台提交优先使用当前默认 `run.sh` 策略，即 **NaN 修复 + context time**，暂不默认启用 pair。
 
+### 2026-05-20：外部经验截图整合
+
+本次从其他参赛者公开经验中提炼出以下可执行信号。整体结论是：多数高分方案并不是靠盲目堆复杂结构，而是先把 baseline、数据、验证集、时间特征、用户特征、训练策略逐项吃透；复杂融合、pair、DIN、时间序列都有人尝试失败，必须单点 ablation。
+
+#### 高频共识
+
+- **用户侧特征加权**
+  - 有人明确建议“给 user 的特征做加权”、“把 int 和 dense 重复/对齐的特征看看怎么加权”。
+  - 这与当前 `62-66` int-dense pair 方向一致，但当前 demo proxy 中 `pair_only/time_pair` 下降，说明权重函数和融合方式需要继续拆开验证，不能直接默认启用。
+
+- **时间特征有效，但用户侧时间更关键**
+  - 多人反馈“单论时间特征有涨点”，也有人提到“只有用户时间涨了不少”。
+  - 也有反馈“有序列时间吗？只有用户时间”、“用户侧时间提升后，序列时间/均值类时间失败告终”。
+  - 当前 `context_time` 和 `context_time_v2` 属于低风险入口；后续更值得做的是 user-level 时间统计，而不是盲目加序列时间维度。
+
+- **验证集切分是核心风险**
+  - 有经验指出 valid 似乎按 `user_id` 切，但 test 更像训练后的未来时间段，因此 time-based valid 会更贴近 test，但本地 valid AUC 可能下降。
+  - 另一条经验明确说“本地验证和线上 gap 比想象大，valid 涨不代表 test 涨”。
+  - 后续实验必须同时记录 baseline split 和 time split，不能只看单一 demo/local AUC。
+
+- **基础训练策略有收益**
+  - 有人反馈 baseline 约 `0.8092`，加 `scale + LR warmup` 到约 `0.812`，改一点特征到 `0.81319`，加时间到 `0.824`。
+  - `bf16/amp`、数据读取提速、全量训练、warmup、cosine/调度、scale 都属于低风险工程优化。
+
+- **调参和 epoch/seed 可能影响较大**
+  - 有人提到第 4 个 epoch、单论时间特征千分级涨点，以及提交 checkpoint 不一定完全等于 local best AUC。
+  - 这提示需要记录每个 epoch 的线上/本地关系，平台提交时可比较 best checkpoint 与最后/指定 epoch checkpoint。
+
+#### 争议或负面信号
+
+- **Focal loss**
+  - 外部有人反馈 focal 到 `0.8135` 可能只是随机波动。
+  - 我们的平台结果 `0.783613` 已经确认当前 focal 配置强负收益，主线放弃。
+
+- **Pair 特征**
+  - 有人最终做出 pair，也有人反馈融合不好做。
+  - 当前项目保留 `--use_user_pair_62_66`，但默认关闭。后续优先做 pair 权重/融合 ablation，而不是和 time、DIN 一起提交。
+
+- **复杂融合**
+  - 多人反馈“两个上分模块融合容易引入冗余特征”、“乱七八糟融合拿不到收益”、“一个机制隐式覆盖后再显式加一遍只会冗余”。
+  - 因此后续新模块必须保持单变量实验，并尽量做可解释、可关闭的显式开关。
+
+- **时间序列/序列时间**
+  - 有人反馈用户侧时间有效，但序列时间相关尝试失败。
+  - 序列增强仍可做，但优先级低于 user 时间统计、验证集一致性、训练策略。
+
+#### 映射到当前项目的执行优先级
+
+1. **P0 验证集重做**
+   - 增加 time-based split 或离线脚本，记录 baseline split vs time split。
+   - 对每个候选至少记录 demo split、time split、平台线上三类结果。
+
+2. **P1 用户时间统计**
+   - 在 `context_time` 基础上新增 user-level 统计候选：
+     - user 历史曝光次数 bucket。
+     - user 最近曝光时间差 bucket。
+     - user 历史 timestamp 均值/方差或活跃 hour/weekday bucket。
+   - 需要避免使用当前样本之后的信息，优先按 timestamp 排序后只用历史。
+
+3. **P2 训练策略**
+   - 增加 warmup + cosine。
+   - 验证 AMP/bf16 是否兼容平台。
+   - 对 sparse reinit 做开关实验：当前外部有人提到“关闭 reinit sparse”值得尝试。
+
+4. **P3 Pair 权重拆解**
+   - 不直接提交复杂 pair。
+   - 逐个验证：
+     - mean pooling。
+     - `log1p` weighted pooling。
+     - normalized dense weight。
+     - pair token 加到 user dense vs concat 后 MLP。
+
+5. **P4 序列/模型结构**
+   - 先跑 `seq_encoder_type=swiglu/longer`、domain length、last-K/top-K。
+   - DIN/HyFormer mix、交叉层、DCNv2 作为后续，不作为下一轮主线。
+
+#### 当前主线约束
+
+- `run.sh` 默认保持：BCE + `--use_context_time`。
+- 不默认启用：`focal`、`rope`、`pair`、`context_time_v2`。
+- `context_time_v2` 已作为候选 behind-flag 存在，只有显式 `--use_context_time_v2` 才启用。
+- 下一次平台提交是否启用 `time_v2`，必须等待 `nanfix_time_v1` 线上分数后决定。
+
 ## 重点结论
 
 目前最值得优先投入的方向是：
 
 1. **验证集一致性**：防止本地虚高。
-2. **时间特征**：多名参赛者验证有效，但要控制维度。
-3. **`62-66` user pair**：int-dense 对齐信息可能是强特征。
-4. **tokenization 修正**：field-aware 编码可能带来显著收益。
-5. **轻量序列增强**：domain length、last-K、top-K 先于复杂 attention。
-6. **训练稳定性**：AMP、warmup、cosine、多 seed、日志规范化。
+2. **用户侧时间特征**：多名参赛者验证有效，但要控制维度并避免未来信息泄漏。
+3. **训练策略**：warmup/cosine、AMP/bf16、sparse reinit 开关、checkpoint epoch 选择。
+4. **`62-66` user pair**：int-dense 对齐信息可能是强特征，但当前必须拆解权重和融合方式。
+5. **tokenization 修正**：field-aware 编码可能带来显著收益。
+6. **轻量序列增强**：domain length、last-K、top-K 先于复杂 attention。
+7. **复杂融合谨慎**：DIN/HyFormer mix、CrossNet、gated fusion 必须单点验证，防止冗余负收益。
