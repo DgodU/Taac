@@ -11,7 +11,6 @@ export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
     --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
-    --use_context_time \
     --num_workers 8 \
     "$@"
 
